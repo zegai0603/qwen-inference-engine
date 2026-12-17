@@ -1,0 +1,95 @@
+"""Command line chat:  python -m engine chat"""
+import argparse
+import readline  # noqa: F401  (importing it gives input() line editing and history)
+import time
+
+from tokenizers import Tokenizer
+
+from .chat import END_OF_REPLY, STOP_TOKENS, system_block, user_turn
+from .generate import generate
+from .model import ContextFull, KVCache, Model, pick_device
+from .sampling import sample
+
+
+def chat(args):
+    print("loading model...", end="", flush=True)
+    tok = Tokenizer.from_file("weights/tokenizer.json")
+    stop_ids = {tok.token_to_id(t) for t in STOP_TOKENS}
+    model = Model(device=args.device, max_len=args.max_len)
+    cache = KVCache(model)  # lives for the whole conversation
+    seen = []  # every token id in the conversation, for the repetition penalty
+    stats = "no turns yet"
+    print(f"\rQwen2.5-0.5B-Instruct on {args.device}, context {args.max_len} tokens. /reset  /stats  /quit")
+
+    def pick(logits):
+        return sample(logits, seen, args.temperature, top_k=args.top_k, top_p=args.top_p,
+                      repetition_penalty=args.repetition_penalty)
+
+    while True:
+        try:
+            text = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if text == "/quit":
+            return
+        if text == "/reset":
+            cache.len = 0  # old entries are simply overwritten later
+            seen.clear()
+            stats = "no turns yet"
+            print("[conversation cleared]")
+            continue
+        if text == "/stats":
+            print(f"last turn: {stats}\ncontext:   {cache.len} / {model.max_len} tokens used")
+            continue
+        if not text:
+            continue
+
+        # Only the new text is tokenised and prefilled; earlier turns are already in the cache.
+        prefix = END_OF_REPLY if cache.len else system_block()
+        new_ids = tok.encode(prefix + user_turn(text)).ids
+        free = model.max_len - cache.len
+        if len(new_ids) >= free:
+            print(f"[context full: this message needs {len(new_ids)} tokens and {free} of "
+                  f"{model.max_len} are free. /reset starts a new conversation.]")
+            continue
+        seen.extend(new_ids)
+
+        print("qwen> ", end="", flush=True)
+        reply, printed = [], 0
+        start = first = time.perf_counter()
+        try:
+            for token in generate(model, cache, new_ids, stop_ids, pick, args.max_new_tokens):
+                if not reply:
+                    first = time.perf_counter()
+                reply.append(token)
+                seen.append(token)
+                # Decode the whole reply each time: one character can span several tokens.
+                # U+FFFD at the end means a character is still incomplete, so wait.
+                shown = tok.decode(reply)
+                if not shown.endswith("�"):
+                    print(shown[printed:], end="", flush=True)
+                    printed = len(shown)
+        except ContextFull:
+            print(f"\n[context full at {model.max_len} tokens: reply cut off. /reset starts a new conversation.]", end="")
+        except KeyboardInterrupt:
+            print(" [stopped]", end="")
+        end = time.perf_counter()
+        print()
+
+        stats = f"prefilled {len(new_ids)} tokens, first token after {first - start:.2f} s, {len(reply)} tokens generated"
+        if len(reply) > 1:
+            stats += f" at {(len(reply) - 1) / (end - first):.1f} tokens/s"
+
+
+parser = argparse.ArgumentParser(prog="python -m engine")
+sub = parser.add_subparsers(dest="command", required=True)
+p = sub.add_parser("chat", help="chat with the model")
+p.add_argument("--device", default=pick_device(), choices=["mps", "cpu"])
+p.add_argument("--max-len", type=int, default=4096, help="context limit in tokens")
+p.add_argument("--max-new-tokens", type=int, default=512, help="longest reply")
+p.add_argument("--temperature", type=float, default=0.7, help="0 = greedy")
+p.add_argument("--top-k", type=int, default=20)
+p.add_argument("--top-p", type=float, default=0.8)
+p.add_argument("--repetition-penalty", type=float, default=1.1)
+chat(parser.parse_args())
