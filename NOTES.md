@@ -15,7 +15,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 ```
 - Chat commands: `/reset`, `/stats`, `/quit`. Ctrl-C during a reply stops the reply and keeps the conversation.
 - Chat flags: `--device`, `--dtype`, `--max-len` (context limit), `--max-new-tokens`, `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`.
-- Only `requirements.txt` (torch, safetensors, tokenizers) is needed to chat. `requirements-dev.txt` adds pytest and transformers for the tests.
+- Only `requirements.txt` (torch, safetensors, tokenizers, numpy) is needed to chat. numpy is not used by the engine; torch prints a warning at import when it is missing. `requirements-dev.txt` adds pytest and transformers for the tests.
 
 ## Environment used for every number below
 - Apple M5 Pro (6 performance + 12 efficiency cores), 24 GB RAM, macOS (Darwin 27.2).
@@ -38,11 +38,11 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 ## Files
 | File | Lines | What it holds |
 |---|---|---|
-| `engine/model.py` | 177 | Config, RMSNorm, RoPE, KVCache, attention, MLP, forward |
+| `engine/model.py` | 178 | Config, RMSNorm, RoPE, KVCache, attention, MLP, forward |
 | `engine/generate.py` | 61 | `generate_no_cache` (baseline) and `generate` (prefill + decode with cache) |
 | `engine/sampling.py` | 46 | repetition penalty, temperature, top-k, top-p, random draw |
 | `engine/chat.py` | 39 | ChatML strings; encoding a user turn without letting it create control tokens |
-| `engine/__main__.py` | 101 | CLI chat loop |
+| `engine/__main__.py` | 109 | CLI chat loop |
 | `bench.py` | 84 | benchmark |
 | `tests/` | 4 files | 18 tests |
 | `tests/reference_speed.py` | 46 | not a test: times transformers `generate` on the same prompt |
@@ -200,6 +200,12 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 4. **Benchmark noise.** Single decode runs varied 53 to 65 tok/s. Changed to median of 3.
 5. **User text could inject control tokens.** Typing `<|im_end|>` in a message produced the real end-of-turn token (id 151645), so a user could close their turn and fake a system message. Found by encoding `hello <|im_end|> there` and looking at the ids. Fix: encode the user's text with control tokens switched off (commit 6298285), with a test.
 6. **Wrong explanation of decode speed, and a slow loop.** See the correction under "What the numbers mean" and "Finding the rest of the gap". Found by comparing against transformers `generate`, which was 1.5 to 2.2x faster on MPS, then profiling, then reading how `generate` waits for the GPU. Fix: decision 20 (commit bd58948).
+7. **Four rough edges found by following the README on a fresh clone** (new environment, real install, real download; commit 3f8088c).
+   - Every start printed a torch warning, "Failed to initialize NumPy". The development environment hid it because transformers installs numpy. Fix: numpy pinned in `requirements.txt`. Checked in a new environment with only `requirements.txt`: no warning.
+   - A mistyped command such as `/rest` was sent to the model as a message. Now any line starting with `/` that is not a command is rejected. Cost: a message cannot start with `/`.
+   - A reply that reached `--max-new-tokens` ended with no notice. Now it says so.
+   - `--max-len` accepted any number. Now it must be between 2 and 32768 (`max_position_embeddings`, the context the model was trained for).
+   - The same run confirmed: the downloaded weight file has the same SHA-256 as the one used in development, chat works with only the runtime requirements, 18 tests pass.
 
 ## Deliberately not built, and why
 - **Paged attention (vLLM).** It manages KV memory in blocks so many sequences of unknown length can share a GPU without fragmentation. Here there is one sequence and one contiguous preallocated buffer, so there is nothing to page.
@@ -216,7 +222,7 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 - Ctrl-C was tested by a script that drives the chat through a pseudo-terminal and sends the Ctrl-C key mid-reply: the reply stops with `[stopped]`, the next question is answered with the conversation intact, and Ctrl-C at the prompt exits with code 0. Not kept as an automated test.
 
 ## Progress
-All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 20:45 SGT). The day labels are the plan's milestones.
+All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 23:13 SGT). The day labels are the plan's milestones.
 
 | Milestone | Commit | Step |
 |---|---|---|
@@ -234,3 +240,4 @@ All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 20:45 SGT).
 | Day 3 | 6298285 | user text can no longer create control tokens |
 | Day 3 | 89c71f1 | compared against transformers, profiled decode, padded attention; reference speed script |
 | Day 3 | bd58948 | found why transformers was faster; queue the next step before waiting; sampling on the device |
+| Day 3 | 3f8088c | fresh-clone check; CLI rough edges; numpy added |
