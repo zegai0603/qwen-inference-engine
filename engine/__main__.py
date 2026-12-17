@@ -20,6 +20,8 @@ def chat(args):
     tok = Tokenizer.from_file("weights/tokenizer.json")
     stop_ids = {tok.token_to_id(t) for t in STOP_TOKENS}
     model = Model(device=args.device, dtype=getattr(torch, args.dtype), max_len=args.max_len)
+    if not 2 <= args.max_len <= model.cfg.max_position_embeddings:
+        raise SystemExit(f"\r--max-len must be between 2 and {model.cfg.max_position_embeddings}, the model's trained context")
     cache = KVCache(model)  # lives for the whole conversation
     # Which tokens have appeared in the conversation, for the repetition penalty.
     seen = torch.zeros(model.cfg.vocab_size, dtype=torch.bool, device=args.device)
@@ -50,6 +52,9 @@ def chat(args):
             continue
         if not text:
             continue
+        if text.startswith("/"):  # a typo such as /rest should not be sent to the model
+            print(f"[unknown command {text.split()[0]}. Commands: /reset  /stats  /quit]")
+            continue
 
         # Only the new text is tokenised and prefilled; earlier turns are already in the cache.
         prefix = END_OF_REPLY if cache.len else system_block()
@@ -79,6 +84,9 @@ def chat(args):
             print(f"\n[context full at {model.max_len} tokens: reply cut off. /reset starts a new conversation.]", end="")
         except KeyboardInterrupt:
             print(" [stopped]", end="")
+        else:
+            if len(reply) == args.max_new_tokens:
+                print(f"\n[reply cut off at {args.max_new_tokens} tokens: raise --max-new-tokens for longer replies.]", end="")
         end = time.perf_counter()
         print()
 

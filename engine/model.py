@@ -24,6 +24,7 @@ class Config:
     num_key_value_heads: int
     rms_norm_eps: float
     rope_theta: float
+    max_position_embeddings: int  # longest context the model was trained for
 
     @classmethod
     def load(cls, path):
