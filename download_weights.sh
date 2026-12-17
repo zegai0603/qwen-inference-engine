@@ -3,6 +3,6 @@
 set -e
 base=https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/main
 mkdir -p weights
-for f in config.json generation_config.json tokenizer.json model.safetensors; do
+for f in config.json generation_config.json tokenizer.json tokenizer_config.json model.safetensors; do
   [ -f "weights/$f" ] || curl -L --fail -o "weights/$f" "$base/$f"
 done
