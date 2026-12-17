@@ -45,6 +45,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 | `engine/__main__.py` | 109 | CLI chat loop |
 | `bench.py` | 84 | benchmark |
 | `tests/` | 4 files | 18 tests |
+| `experiments/` | 5 files, 287 lines | reproducible measurements behind the claims below; not part of the engine |
 | `tests/reference_speed.py` | 46 | not a test: times transformers `generate` on the same prompt |
 
 ## Decisions and why
@@ -113,9 +114,9 @@ The first row was measured with other apps busy (load average about 3.7), so par
 - CPU: ours matches it (56.3 against 55.6 tok/s).
 - MPS: ours reaches 92% of it in float32 (103.9 against 113.2) and 87% in half precision (165.1 against 190.3).
 - Before the work described below it was 1.5x behind in float32 and 2.0x behind in half precision (75.8 against 114.2, 97.5 against 190.8, at commit 89c71f1).
-- What is left is the fused attention kernel, which we do not use on purpose. Swapping it into the current engine (one-off test) gave 106.8 tok/s in float32 and 187.6 in float16, against 113.2 and 190.3 for the reference. So in half precision the kernel accounts for all of the remaining gap; in float32 about 6% is still unexplained.
+- What is left is mostly the fused attention kernel, which we do not use on purpose. Swapping it into the engine gives 109.8 tok/s in float32 and 183.6 in float16 (experiment 3 below), against 113.2 and 190.3 for the reference. The last 3 to 4% is unexplained.
 
-### Finding the rest of the gap (one-off experiments on MPS, float32 unless noted; scratch scripts, not in the repo)
+### Finding the rest of the gap (one-off experiments on MPS, float32 unless noted; steps 1, 6 and 7 can be rerun with `experiments/`, see below)
 The question after the profiling below: the reference was still 1.5 to 2x faster, and the fused kernel explained only part of it. Steps, in order:
 
 1. **Is the reference's model code faster?** No. Calling the reference model one token at a time in our own loop: 11.7 ms per token with its fused kernel, 15.6 to 17.4 ms with its plain ("eager") attention. Ours at that point: 12.9 ms. But its `generate` took 8.8 ms. So the difference was in the loop around the model.
@@ -125,6 +126,53 @@ The question after the profiling below: the reference was still 1.5 to 2x faster
 5. **Is it the arguments `generate` passes?** No. Replaying its exact arguments (its cache object, `logits_to_keep`, `position_ids`) in a manual loop: 11.8 to 12.2 ms.
 6. **Where does `generate` wait, then?** A Python-level profile (cProfile) showed one call to `torch.Event.synchronize` per token, 3.7 ms. The source (`transformers/generation/utils.py`) defers the stop decision by one step on MPS: non-blocking copy of the token to the CPU, record an event, run the next forward pass, then wait on the earlier event.
 7. **Does the same pattern work in our engine?** Yes. Same tokens, 15.6 to 10.9 ms per token in float32 and 11.5 to 6.7 in float16 in the test (machine busy, load average about 7). Built in as decision 20.
+
+### Experiments that can be rerun (`experiments/`, commit 993d94e, load average about 2.3 to 3.4)
+These are the measurements behind the main claims, as scripts. Each prints its own numbers. Run from the repo root.
+
+**1. Loop order.** `.venv/bin/python -m experiments.loop_order [float32|float16] [mps|cpu]`
+Same model code, same tokens; only the order of "read the token" and "queue the next pass" differs.
+
+| Device, dtype | Wait, then queue | Queue, then wait | Ratio |
+|---|---|---|---|
+| MPS float32 | 72.7 tok/s | 101.6 tok/s | 1.40x |
+| MPS float16 | 103.0 tok/s | 160.5 tok/s | 1.56x |
+| CPU float32 | 54.4 tok/s | 53.7 tok/s | 0.99x |
+
+**2. Where the reference waits.** `.venv/bin/python -m experiments.reference_loop [float32|float16]` (needs `requirements-dev.txt`)
+
+| dtype | Reference model called one token at a time | Its `generate()` | Largest own-time function in `generate()` |
+|---|---|---|---|
+| float32 | 12.04 ms per token | 9.08 ms per token | `torch.Event.synchronize`, 4.58 ms per token, 1.0 calls per token |
+| float16 | 8.45 ms per token | 5.40 ms per token | `torch.Event.synchronize`, 1.59 ms per token, 1.0 calls per token |
+
+**3. Fused attention.** `.venv/bin/python -m experiments.fused_attention [float32|float16]`
+The engine with `F.scaled_dot_product_attention` swapped in, nothing else changed, same tokens.
+
+| dtype | Attention written out | Fused call | Ratio | Reference (benchmark table) |
+|---|---|---|---|---|
+| float32 | 101.0 tok/s | 109.8 tok/s | 1.09x | 113.2 tok/s |
+| float16 | 161.7 tok/s | 183.6 tok/s | 1.14x | 190.3 tok/s |
+
+With the fused call the engine would be at about 96 to 97% of the reference. An earlier one-off run gave 106.8 (float32) and 187.6 (float16); the float32 figure moves by a few percent between runs.
+
+**4. Batched decode.** `.venv/bin/python -m experiments.batched_decode [--device mps|cpu] [--dtype float32|float16]`
+A copy of the forward pass with a batch dimension in front. Every conversation gets the same 42-token prompt and 128 greedy tokens. Decode only, median of 3. In every row all conversations produced exactly the engine's tokens.
+
+| Conversations | MPS float32 total | each | MPS float16 total | each | CPU float32 total | each |
+|---|---|---|---|---|---|---|
+| 1 | 103.5 tok/s | 103.5 | 166.6 tok/s | 166.6 | 55.6 tok/s | 55.6 |
+| 2 | 197.8 | 98.9 | 296.4 | 148.2 | 42.9 | 21.5 |
+| 4 | 364.1 | 91.0 | 534.4 | 133.6 | 83.1 | 20.8 |
+| 8 | 621.7 | 77.7 | 912.0 | 114.0 | 159.3 | 19.9 |
+| 16 | 717.0 | 44.8 | 1364.4 | 85.3 | 294.1 | 18.4 |
+| 32 | 1055.0 | 33.0 | 1780.3 | 55.6 | 495.7 | 15.5 |
+
+- One step for 1 conversation and one step for 8 cost nearly the same on MPS (9.66 ms against 12.87 ms in float32). Each step reads every weight once whatever the batch size, so the weight reads are shared.
+- Total throughput rises about 10x at 32 conversations; each conversation gets slower (103.5 to 33.0 tok/s in float32). That is the throughput against latency trade-off of batching.
+- KV cache memory: 24.0 KB per token per conversation in float32 (2 tensors x 24 layers x 2 heads x 64 x 4 bytes), 12.0 KB in half precision. A full 4096-token conversation is 101 MB. With 14 key/value heads instead of 2 it would be 7 times that.
+- Not explained: on CPU, going from 1 to 2 conversations makes a step 2.6x slower (17.99 ms to 46.58 ms), so 2 conversations are slower in total than 1. From 2 to 32 the step time barely grows. Not investigated.
+- What this does not cover: conversations of different lengths (needs padding and a per-conversation mask), requests joining and leaving a running batch (continuous batching), and memory shared in blocks between conversations (paged attention). The experiment measures the gain those are built to capture.
 
 ### Where decode time goes (MPS, one-off profiling; scripts were scratch files and are not in the repo)
 Method: prefill the benchmark prompt, then time 150 to 200 single-token decode steps. Before any change one token took about 14.5 ms in float32 and 11.6 ms in float16.
@@ -209,20 +257,20 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 
 ## Deliberately not built, and why
 - **Paged attention (vLLM).** It manages KV memory in blocks so many sequences of unknown length can share a GPU without fragmentation. Here there is one sequence and one contiguous preallocated buffer, so there is nothing to page.
-- **Continuous batching.** It adds and removes requests from the running batch each decode step to raise throughput across users. A single-user CLI has one sequence, so there is nothing to batch.
+- **Continuous batching.** It adds and removes requests from the running batch each decode step to raise throughput across users. A single-user CLI has one sequence, so there is nothing to batch. What batching would gain is measured in `experiments/batched_decode.py`: about 10x total throughput at 32 conversations.
 - **int8 quantisation.** Chose the precision comparison as the one measured extra. In this design it would mean dequantising to float before each matmul, so the gain would be memory only; not tried.
 - **CUDA.** Not available here, so not tested and not offered. The code is device-agnostic; it would need `"cuda"` added to `pick_device()` and the `--device` choices.
 - **Sliding context window.** See decision 11.
 
 ## Known limits and possible next steps
-- On MPS the reference implementation is still 8 to 13% faster. That is its fused attention kernel, which we leave out on purpose; about 6% in float32 is unexplained.
+- On MPS the reference implementation is still 8 to 13% faster. That is its fused attention kernel, which we leave out on purpose; a few percent is unexplained (see the experiments section).
 - The speculative step (decision 20) is tested for stop tokens and checked by hand for Ctrl-C, but not on CUDA, where `torch.Event` also exists.
 - Must be run from the repo root (`weights/` is a relative path).
 - One conversation per process. No saving of history.
 - Ctrl-C was tested by a script that drives the chat through a pseudo-terminal and sends the Ctrl-C key mid-reply: the reply stops with `[stopped]`, the next question is answered with the conversation intact, and Ctrl-C at the prompt exits with code 0. Not kept as an automated test.
 
 ## Progress
-All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 23:13 SGT). The day labels are the plan's milestones.
+All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT). The day labels are the plan's milestones.
 
 | Milestone | Commit | Step |
 |---|---|---|
@@ -241,3 +289,4 @@ All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 23:13 SGT).
 | Day 3 | 89c71f1 | compared against transformers, profiled decode, padded attention; reference speed script |
 | Day 3 | bd58948 | found why transformers was faster; queue the next step before waiting; sampling on the device |
 | Day 3 | 3f8088c | fresh-clone check; CLI rough edges; numpy added |
+| Day 3 | 993d94e | `experiments/`: the main measurements as rerunnable scripts, and batched decode |
