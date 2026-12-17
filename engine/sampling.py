@@ -32,8 +32,8 @@ def candidates(logits, seen_ids=(), temperature=0.7, top_k=20, top_p=0.8, repeti
     return probs / probs.sum(), ids
 
 
-def sample(logits, seen_ids=(), temperature=0.7, **kwargs):
-    if temperature == 0:  # greedy: no randomness, no filtering needed
-        return int(logits.argmax())
-    probs, ids = candidates(logits, seen_ids, temperature, **kwargs)
+def sample(logits, seen_ids=(), temperature=0.7, top_k=20, top_p=0.8, repetition_penalty=1.1):
+    if temperature == 0:  # greedy: keep only the single most likely token (after the penalty)
+        temperature, top_k = 1.0, 1
+    probs, ids = candidates(logits, seen_ids, temperature, top_k, top_p, repetition_penalty)
     return int(ids[torch.multinomial(probs, 1)])

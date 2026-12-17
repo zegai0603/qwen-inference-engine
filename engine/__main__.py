@@ -2,6 +2,7 @@
 import argparse
 import readline  # noqa: F401  (importing it gives input() line editing and history)
 import time
+from pathlib import Path
 
 import torch
 from tokenizers import Tokenizer
@@ -13,6 +14,8 @@ from .sampling import sample
 
 
 def chat(args):
+    if not Path("weights/model.safetensors").exists():
+        raise SystemExit("weights/ not found: run ./download_weights.sh from the repo root first")
     print("loading model...", end="", flush=True)
     tok = Tokenizer.from_file("weights/tokenizer.json")
     stop_ids = {tok.token_to_id(t) for t in STOP_TOKENS}

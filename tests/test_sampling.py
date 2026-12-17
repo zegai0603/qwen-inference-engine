@@ -45,3 +45,9 @@ def test_sample_only_returns_allowed_tokens():
     torch.manual_seed(0)
     drawn = {sample(LOGITS, **{**PLAIN, "top_k": 2}) for _ in range(200)}
     assert drawn == {0, 1}
+
+
+def test_greedy_still_applies_repetition_penalty():
+    logits = torch.tensor([2.0, 1.9])
+    assert sample(logits, temperature=0, repetition_penalty=1.0) == 0
+    assert sample(logits, seen_ids=[0], temperature=0, repetition_penalty=2.0) == 1
