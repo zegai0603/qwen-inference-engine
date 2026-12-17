@@ -136,10 +136,12 @@ class Model:
         return (gate * (x @ w[prefix + "up_proj.weight"].T)) @ w[prefix + "down_proj.weight"].T
 
     @torch.no_grad()
-    def forward(self, ids, cache=None):
+    def forward(self, ids, cache=None, last_only=False):
         """ids: (T,) token ids -> logits (T, vocab): scores for the token after each position.
 
         With a cache, `ids` are only the new tokens; they attend to the cached ones too.
+        last_only returns just the final position's logits (vocab,), which is all
+        generation needs, and skips the output head for the other positions.
         """
         w, eps = self.w, self.cfg.rms_norm_eps
         T = len(ids)
@@ -157,6 +159,8 @@ class Model:
         if cache:
             # Advance only after every layer has written, so an interrupted pass leaves the cache valid.
             cache.len += T
+        if last_only:
+            x = x[-1]
         x = rms_norm(x, w["model.norm.weight"], eps)
         # The output head shares its weights with the embedding table (tied weights).
         return x @ w["model.embed_tokens.weight"].T

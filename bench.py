@@ -53,7 +53,7 @@ second_half = (n - n // 2) / (t[-1] - t[n // 2])
 # Prefill alone: one pass over the prompt into an empty cache.
 cache = KVCache(model)
 start = time.perf_counter()
-greedy(model.forward(torch.tensor(ids, device=model.device), cache)[-1])  # reading the result waits for the GPU
+greedy(model.forward(torch.tensor(ids, device=model.device), cache, last_only=True))  # reading the result waits for the GPU
 prefill = time.perf_counter() - start
 
 # Decode speed is noisy from run to run, so take the median of three.

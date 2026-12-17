@@ -34,6 +34,12 @@ def test_logits_match_reference(ids, reference, device):
     assert torch.equal(ours.argmax(-1), reference.argmax(-1))
 
 
+def test_last_only_equals_last_row(ids):
+    model = Model()
+    x = torch.tensor(ids)
+    assert torch.allclose(model.forward(x, last_only=True), model.forward(x)[-1], atol=1e-4)
+
+
 def test_float16_stays_close_to_float32(ids):
     """Guards a bug we hit: squaring inside RMSNorm overflowed float16 and wrecked the logits."""
     device = pick_device()

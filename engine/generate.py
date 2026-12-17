@@ -10,7 +10,7 @@ def generate_no_cache(model, prompt_ids, stop_ids, max_new_tokens=256):
     """
     ids = list(prompt_ids)
     for _ in range(max_new_tokens):
-        logits = model.forward(torch.tensor(ids, device=model.device))[-1]
+        logits = model.forward(torch.tensor(ids, device=model.device), last_only=True)
         next_id = int(logits.argmax())
         if next_id in stop_ids:
             return
@@ -27,10 +27,10 @@ def generate(model, cache, new_ids, stop_ids, pick, max_new_tokens=512):
     Every token yielded has been fed into the cache, so after this returns the
     cache holds exactly: everything before + new_ids + the yielded tokens.
     """
-    logits = model.forward(torch.tensor(new_ids, device=model.device), cache)[-1]  # prefill
+    logits = model.forward(torch.tensor(new_ids, device=model.device), cache, last_only=True)  # prefill
     for _ in range(max_new_tokens):
         next_id = pick(logits)
         if next_id in stop_ids:
             return
-        logits = model.forward(torch.tensor([next_id], device=model.device), cache)[-1]  # decode
+        logits = model.forward(torch.tensor([next_id], device=model.device), cache, last_only=True)  # decode
         yield next_id
