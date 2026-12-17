@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest
+transformers  # tests only: reference logits. Never imported by the engine.
