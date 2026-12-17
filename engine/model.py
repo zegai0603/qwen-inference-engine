@@ -55,6 +55,28 @@ def apply_rope(x, cos, sin):
     return x * cos + torch.cat([-b, a], dim=-1) * sin
 
 
+class ContextFull(Exception):
+    pass
+
+
+class KVCache:
+    """Keys and values of every token seen so far, for every layer.
+
+    Space for max_len tokens is allocated once. `len` says how many positions are
+    filled; everything past it is unused. Keys are stored after RoPE: a key's
+    rotation depends only on its own position, so it never needs recomputing.
+    """
+
+    def __init__(self, model):
+        cfg = model.cfg
+        d = cfg.hidden_size // cfg.num_attention_heads
+        shape = (cfg.num_hidden_layers, cfg.num_key_value_heads, 1, model.max_len, d)
+        dtype = model.cos.dtype
+        self.k = torch.zeros(shape, device=model.device, dtype=dtype)
+        self.v = torch.zeros(shape, device=model.device, dtype=dtype)
+        self.len = 0
+
+
 class Model:
     def __init__(self, weights_dir="weights", device="cpu", dtype=torch.float32, max_len=4096):
         weights_dir = Path(weights_dir)
@@ -67,7 +89,7 @@ class Model:
         cos, sin = rope_tables(head_dim, self.cfg.rope_theta, max_len)
         self.cos, self.sin = cos.to(device, dtype), sin.to(device, dtype)
 
-    def attention(self, x, prefix, mask):
+    def attention(self, x, prefix, mask, layer, cache):
         w, cfg = self.w, self.cfg
         T, D = x.shape
         K = cfg.num_key_value_heads
@@ -85,10 +107,20 @@ class Model:
         k = k.view(T, K, 1, d).permute(1, 2, 0, 3)  # (K, 1, T, d)
         v = v.view(T, K, 1, d).permute(1, 2, 0, 3)  # (K, 1, T, d)
 
-        q = apply_rope(q, self.cos[:T], self.sin[:T])
-        k = apply_rope(k, self.cos[:T], self.sin[:T])
+        # The new tokens sit at absolute positions start .. start+T.
+        start = cache.len if cache else 0
+        cos, sin = self.cos[start : start + T], self.sin[start : start + T]
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
 
-        scores = q @ k.transpose(-1, -2) / d**0.5  # (K, G, T, T)
+        if cache:
+            # Store the new keys/values, then attend over everything stored: S = start + T.
+            cache.k[layer, :, :, start : start + T] = k
+            cache.v[layer, :, :, start : start + T] = v
+            k = cache.k[layer, :, :, : start + T]  # (K, 1, S, d)
+            v = cache.v[layer, :, :, : start + T]
+
+        scores = q @ k.transpose(-1, -2) / d**0.5  # (K, G, T, S)
         probs = torch.softmax(scores + mask, dim=-1)
         out = probs @ v  # (K, G, T, d)
         out = out.permute(2, 0, 1, 3).reshape(T, D)  # heads back side by side
@@ -101,17 +133,27 @@ class Model:
         return (gate * (x @ w[prefix + "up_proj.weight"].T)) @ w[prefix + "down_proj.weight"].T
 
     @torch.no_grad()
-    def forward(self, ids):
-        """ids: (T,) token ids -> logits (T, vocab): scores for the token after each position."""
+    def forward(self, ids, cache=None):
+        """ids: (T,) token ids -> logits (T, vocab): scores for the token after each position.
+
+        With a cache, `ids` are only the new tokens; they attend to the cached ones too.
+        """
         w, eps = self.w, self.cfg.rms_norm_eps
         T = len(ids)
+        start = cache.len if cache else 0
+        if start + T > self.max_len:
+            raise ContextFull(f"{start + T} tokens would exceed the context limit of {self.max_len}")
         x = w["model.embed_tokens.weight"][ids]  # (T, D)
-        # Causal mask: position i may not look at positions after i.
-        mask = torch.full((T, T), float("-inf"), device=x.device, dtype=x.dtype).triu(1)
+        # Causal mask, (T, start + T): new token i sits at position start + i and may
+        # not look at later positions. For a single new token the row is all zeros.
+        mask = torch.full((T, start + T), float("-inf"), device=x.device, dtype=x.dtype).triu(start + 1)
         for i in range(self.cfg.num_hidden_layers):
             p = f"model.layers.{i}."
-            x = x + self.attention(rms_norm(x, w[p + "input_layernorm.weight"], eps), p + "self_attn.", mask)
+            x = x + self.attention(rms_norm(x, w[p + "input_layernorm.weight"], eps), p + "self_attn.", mask, i, cache)
             x = x + self.mlp(rms_norm(x, w[p + "post_attention_layernorm.weight"], eps), p + "mlp.")
+        if cache:
+            # Advance only after every layer has written, so an interrupted pass leaves the cache valid.
+            cache.len += T
         x = rms_norm(x, w["model.norm.weight"], eps)
         # The output head shares its weights with the embedding table (tied weights).
         return x @ w["model.embed_tokens.weight"].T
