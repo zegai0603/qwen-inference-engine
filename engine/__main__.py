@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from tokenizers import Tokenizer
 
-from .chat import END_OF_REPLY, STOP_TOKENS, system_block, user_turn
+from .chat import END_OF_REPLY, STOP_TOKENS, encode_user_turn, system_block
 from .generate import generate
 from .model import ContextFull, KVCache, Model, pick_device
 from .sampling import sample
@@ -51,7 +51,7 @@ def chat(args):
 
         # Only the new text is tokenised and prefilled; earlier turns are already in the cache.
         prefix = END_OF_REPLY if cache.len else system_block()
-        new_ids = tok.encode(prefix + user_turn(text)).ids
+        new_ids = encode_user_turn(tok, prefix, text)
         free = model.max_len - cache.len
         if len(new_ids) >= free:
             print(f"[context full: this message needs {len(new_ids)} tokens and {free} of "

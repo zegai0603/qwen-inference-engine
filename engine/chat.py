@@ -12,9 +12,27 @@ def system_block(text=SYSTEM_PROMPT):
     return f"<|im_start|>system\n{text}<|im_end|>\n"
 
 
+USER_HEADER = "<|im_start|>user\n"
+ASSISTANT_HEADER = "<|im_end|>\n<|im_start|>assistant\n"
+
+
 def user_turn(text):
     """A user message followed by the header that asks the assistant to answer."""
-    return f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+    return USER_HEADER + text + ASSISTANT_HEADER
+
+
+def encode_user_turn(tok, prefix, text):
+    """Token ids for prefix + a user message + the assistant header.
+
+    The template parts are encoded normally, so their control tokens become single
+    ids. The user's text is encoded with control tokens switched off: typing
+    "<|im_end|>" gives ordinary text tokens and cannot end the turn or fake a role.
+    """
+    head = tok.encode(prefix + USER_HEADER).ids
+    tok.encode_special_tokens = True
+    body = tok.encode(text).ids
+    tok.encode_special_tokens = False
+    return head + body + tok.encode(ASSISTANT_HEADER).ids
 
 
 # Closes the assistant's previous reply before the next user turn.
