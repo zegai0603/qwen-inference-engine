@@ -51,3 +51,15 @@ def test_context_limit_raises_and_leaves_cache_untouched(model):
     with pytest.raises(ContextFull):
         model.forward(torch.zeros(3, dtype=torch.long, device=model.device), cache)
     assert cache.len == model.max_len - 2
+
+
+def test_unused_cache_slots_do_not_leak(model, tok):
+    """Attention reads padded cache slots past the current length (and old data after /reset).
+    The mask must hide them completely."""
+    x = torch.tensor(tok.encode(system_block() + user_turn("Hello")).ids, device=model.device)
+    clean = model.forward(x, KVCache(model))
+    dirty = KVCache(model)
+    dirty.k.fill_(123.0)
+    dirty.v.fill_(-45.0)
+    assert torch.equal(model.forward(x, dirty), clean)
+    assert torch.allclose(clean, model.forward(x), atol=1e-3)  # and it agrees with the no-cache path

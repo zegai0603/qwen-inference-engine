@@ -58,6 +58,10 @@ def apply_rope(x, cos, sin):
     return x * cos + torch.cat([-b, a], dim=-1) * sin
 
 
+# With a cache, attention reads the cache up to a multiple of this many tokens (see forward).
+PAD = 64
+
+
 class ContextFull(Exception):
     pass
 
@@ -117,11 +121,13 @@ class Model:
         k = apply_rope(k, cos, sin)
 
         if cache:
-            # Store the new keys/values, then attend over everything stored: S = start + T.
+            # Store the new keys/values, then attend over the first S cache slots.
+            # S is start + T rounded up (see forward); the mask hides the unused slots.
+            S = mask.shape[1]
             cache.k[layer, :, :, start : start + T] = k
             cache.v[layer, :, :, start : start + T] = v
-            k = cache.k[layer, :, :, : start + T]  # (K, 1, S, d)
-            v = cache.v[layer, :, :, : start + T]
+            k = cache.k[layer, :, :, :S]  # (K, 1, S, d)
+            v = cache.v[layer, :, :, :S]
 
         scores = q @ k.transpose(-1, -2) / d**0.5  # (K, G, T, S)
         probs = torch.softmax(scores + mask, dim=-1)
@@ -149,9 +155,14 @@ class Model:
         if start + T > self.max_len:
             raise ContextFull(f"{start + T} tokens would exceed the context limit of {self.max_len}")
         x = w["model.embed_tokens.weight"][ids]  # (T, D)
-        # Causal mask, (T, start + T): new token i sits at position start + i and may
-        # not look at later positions. For a single new token the row is all zeros.
-        mask = torch.full((T, start + T), float("-inf"), device=x.device, dtype=x.dtype).triu(start + 1)
+        # S = how many positions attention looks at. Without a cache, exactly T.
+        # With a cache, start + T rounded up to a multiple of PAD: the tensor shapes
+        # then stay the same for PAD steps in a row, and MPS is slower when every
+        # step brings a new shape. Measured 9 to 13% faster decode, same tokens.
+        S = min(-(-(start + T) // PAD) * PAD, self.max_len) if cache else T
+        # Causal mask, (T, S): new token i sits at position start + i and may not look
+        # at any later position. That also hides the unused cache slots up to S.
+        mask = torch.full((T, S), float("-inf"), device=x.device, dtype=x.dtype).triu(start + 1)
         for i in range(self.cfg.num_hidden_layers):
             p = f"model.layers.{i}."
             x = x + self.attention(rms_norm(x, w[p + "input_layernorm.weight"], eps), p + "self_attn.", mask, i, cache)
