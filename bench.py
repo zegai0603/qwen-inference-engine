@@ -3,6 +3,7 @@
 python bench.py [--device mps|cpu] [--dtype float32|bfloat16|float16] [--new-tokens 128]
 """
 import argparse
+import statistics
 import time
 
 import torch
@@ -55,8 +56,12 @@ start = time.perf_counter()
 greedy(model.forward(torch.tensor(ids, device=model.device), cache)[-1])  # reading the result waits for the GPU
 prefill = time.perf_counter() - start
 
-cache_tokens, t = run(generate(model, KVCache(model), ids, no_stop, greedy, n))
-decode_rate = (n - 1) / (t[-1] - t[1])
+# Decode speed is noisy from run to run, so take the median of three.
+rates = []
+for _ in range(3):
+    cache_tokens, t = run(generate(model, KVCache(model), ids, no_stop, greedy, n))
+    rates.append((n - 1) / (t[-1] - t[1]))
+decode_rate = statistics.median(rates)
 
 weights_gb = sum(v.numel() * v.element_size() for v in model.w.values()) / 1e9
 cache_mb = (cache.k.numel() + cache.v.numel()) * cache.k.element_size() / 1e6
@@ -65,6 +70,15 @@ print(f"device {args.device}, dtype {args.dtype}, torch {torch.__version__}")
 print(f"prompt {len(ids)} tokens, {n} new tokens, greedy")
 print(f"weights {weights_gb:.2f} GB, KV cache {cache_mb:.0f} MB for {model.max_len} tokens")
 print(f"no cache : {base_rate:6.1f} tokens/s  (first half {first_half:.1f}, second half {second_half:.1f})")
-print(f"KV cache : {decode_rate:6.1f} tokens/s decode, prefill {prefill * 1000:.0f} ms "
+print(f"KV cache : {decode_rate:6.1f} tokens/s decode (median of 3: {', '.join(f'{r:.1f}' for r in sorted(rates))}), prefill {prefill * 1000:.0f} ms "
       f"({len(ids) / prefill:.0f} tokens/s), first token after {(t[1] - t[0]) * 1000:.0f} ms")
 print(f"speed-up : {decode_rate / base_rate:.1f}x, same tokens as no cache: {cache_tokens == base_tokens}")
+
+if args.dtype != "float32":
+    # What does lower precision cost? Compare against float32 on the same device.
+    full = Model(device=args.device)
+    x = torch.tensor(ids, device=model.device)
+    diff = (model.forward(x).float() - full.forward(x)).abs().max().item()
+    full_tokens, _ = run(generate(full, KVCache(full), ids, no_stop, greedy, n))
+    same = next((i for i, (a, b) in enumerate(zip(cache_tokens, full_tokens)) if a != b), n)
+    print(f"vs float32: max abs logit diff {diff:.3f} on the prompt, first {same} of {n} greedy tokens identical")

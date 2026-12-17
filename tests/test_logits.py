@@ -32,3 +32,13 @@ def test_logits_match_reference(ids, reference, device):
     print(f"{device}: max abs logit diff {diff:.2e} (logit range {reference.min():.1f} to {reference.max():.1f})")
     assert diff < 1e-2
     assert torch.equal(ours.argmax(-1), reference.argmax(-1))
+
+
+def test_float16_stays_close_to_float32(ids):
+    """Guards a bug we hit: squaring inside RMSNorm overflowed float16 and wrecked the logits."""
+    device = pick_device()
+    x = torch.tensor(ids, device=device)
+    full = Model(device=device).forward(x)
+    half = Model(device=device, dtype=torch.float16).forward(x).float()
+    assert (half - full).abs().max().item() < 1.0
+    assert (half.argmax(-1) == full.argmax(-1)).float().mean().item() > 0.9

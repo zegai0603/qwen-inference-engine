@@ -37,7 +37,10 @@ def pick_device():
 
 def rms_norm(x, weight, eps):
     # Divide each vector by its root-mean-square, then apply a learned scale.
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * weight
+    # Computed in float32: values here reach about 1,700, and their squares
+    # overflow float16 (max 65,504). In float32 mode .float() changes nothing.
+    x32 = x.float()
+    return (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype) * weight
 
 
 def rope_tables(head_dim, theta, max_len):

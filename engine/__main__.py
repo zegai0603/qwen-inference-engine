@@ -3,6 +3,7 @@ import argparse
 import readline  # noqa: F401  (importing it gives input() line editing and history)
 import time
 
+import torch
 from tokenizers import Tokenizer
 
 from .chat import END_OF_REPLY, STOP_TOKENS, system_block, user_turn
@@ -15,11 +16,11 @@ def chat(args):
     print("loading model...", end="", flush=True)
     tok = Tokenizer.from_file("weights/tokenizer.json")
     stop_ids = {tok.token_to_id(t) for t in STOP_TOKENS}
-    model = Model(device=args.device, max_len=args.max_len)
+    model = Model(device=args.device, dtype=getattr(torch, args.dtype), max_len=args.max_len)
     cache = KVCache(model)  # lives for the whole conversation
     seen = []  # every token id in the conversation, for the repetition penalty
     stats = "no turns yet"
-    print(f"\rQwen2.5-0.5B-Instruct on {args.device}, context {args.max_len} tokens. /reset  /stats  /quit")
+    print(f"\rQwen2.5-0.5B-Instruct on {args.device} ({args.dtype}), context {args.max_len} tokens. /reset  /stats  /quit")
 
     def pick(logits):
         return sample(logits, seen, args.temperature, top_k=args.top_k, top_p=args.top_p,
@@ -86,6 +87,7 @@ parser = argparse.ArgumentParser(prog="python -m engine")
 sub = parser.add_subparsers(dest="command", required=True)
 p = sub.add_parser("chat", help="chat with the model")
 p.add_argument("--device", default=pick_device(), choices=["mps", "cpu"])
+p.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
 p.add_argument("--max-len", type=int, default=4096, help="context limit in tokens")
 p.add_argument("--max-new-tokens", type=int, default=512, help="longest reply")
 p.add_argument("--temperature", type=float, default=0.7, help="0 = greedy")
