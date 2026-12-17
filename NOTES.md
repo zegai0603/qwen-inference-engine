@@ -9,7 +9,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 .venv/bin/python -m engine chat                      # streaming multi-turn chat
 .venv/bin/python -m engine chat --dtype float16      # half the memory, faster on MPS
 .venv/bin/python -m engine chat --device cpu --temperature 0
-.venv/bin/python -m pytest -q                        # 17 tests
+.venv/bin/python -m pytest -q                        # 18 tests
 .venv/bin/python bench.py --new-tokens 256           # benchmark
 .venv/bin/python tests/reference_speed.py            # same benchmark on Hugging Face transformers, as a yardstick
 ```
@@ -39,12 +39,12 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 | File | Lines | What it holds |
 |---|---|---|
 | `engine/model.py` | 177 | Config, RMSNorm, RoPE, KVCache, attention, MLP, forward |
-| `engine/generate.py` | 36 | `generate_no_cache` (baseline) and `generate` (prefill + decode with cache) |
-| `engine/sampling.py` | 39 | repetition penalty, temperature, top-k, top-p, random draw |
+| `engine/generate.py` | 61 | `generate_no_cache` (baseline) and `generate` (prefill + decode with cache) |
+| `engine/sampling.py` | 46 | repetition penalty, temperature, top-k, top-p, random draw |
 | `engine/chat.py` | 39 | ChatML strings; encoding a user turn without letting it create control tokens |
-| `engine/__main__.py` | 100 | CLI chat loop |
+| `engine/__main__.py` | 101 | CLI chat loop |
 | `bench.py` | 84 | benchmark |
-| `tests/` | 4 files | 17 tests |
+| `tests/` | 4 files | 18 tests |
 | `tests/reference_speed.py` | 46 | not a test: times transformers `generate` on the same prompt |
 
 ## Decisions and why
@@ -56,28 +56,29 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 6. **Keys are cached after RoPE.** A key's rotation depends only on its own absolute position, so it is computed once.
 7. **The cache length advances only after all 24 layers have written.** An interrupted forward pass (Ctrl-C) leaves the cache valid; half-written entries sit beyond the counter and are overwritten later.
 8. **Prefill and decode are the same `forward`.** Prefill passes T new tokens (mask `(T, S)`), decode passes 1. `generate()` calls it once for the prompt, then once per token.
-9. **A token is shown only after it is in the cache.** In `generate()`, the decode step for a token runs before the token is yielded. So the cache always equals what was printed, including after Ctrl-C or a context-limit stop. Cost: the first token appears one decode step (about 15 ms) later than it could. That is why "first token after" in the benchmark is prefill plus one decode step.
+9. **The cache always equals what was shown.** `generate()` feeds each token to the model before it knows the token's value (decision 20). If the token turns out to be a stop token, or the wait is interrupted by Ctrl-C, the cache length is set back to what it was before that step. So after any turn the cache holds exactly the prompt plus the tokens that were yielded. Tested for the stop token; Ctrl-C checked in a pseudo-terminal (context count after the interrupt was 38 prompt + 195 shown = 233).
 10. **Cache reuse across turns.** Each turn tokenises only `<|im_end|>\n` + the new user message + the assistant header and prefills that. Measured in the chat: turn 2 prefilled 15 tokens while the context held 82. Tested: tokens equal re-running the whole conversation from scratch.
 11. **Context limit.** Default 4096 tokens (model supports 32,768; 4096 keeps the cache at 101 MB). A message that does not fit is rejected before any work with a message naming the sizes. A reply that hits the limit is cut off with a message. Both say to use `/reset`. No sliding window or summarising: dropping old tokens would invalidate the cache (every later key/value depends on them).
 12. **Sampling defaults = the model's `generation_config.json`:** temperature 0.7, top-k 20, top-p 0.8, repetition penalty 1.1. Order: penalty, temperature, top-k, top-p, draw. `--temperature 0` is greedy (top-k 1) and still applies the penalty. The penalty covers every token in the conversation, prompt included (same as the Hugging Face behaviour).
-13. **Sampling runs on CPU.** The logits (152k numbers) are moved off the GPU per token. Chat with default sampling (`python -m engine chat`, same prompt as the benchmark, `/stats`) measured 65.1 and 65.6 tokens/s in float32 and 83.1 in float16, against 63.7 and 84.9 for on-device greedy in the benchmark at that time (commit a4b8068). The cost is within noise.
+13. **Sampling runs on the device, with no read-back.** Penalty, temperature, top-k, top-p and the random draw are all tensor operations on the logits' device, and the result is a 1-element tensor that stays there. The "seen" set for the repetition penalty is a boolean vector over the vocabulary on the device. Top-p zeroes probabilities instead of removing entries, because filtering by a mask needs a read-back to know the new size. Reason: decision 20. Cost against greedy, measured in the chat with default sampling (`python -m engine chat [--dtype float16]`, benchmark prompt, `/stats`, commit bd58948): 96.9 and 96.5 tok/s in float32, 150.4 and 150.0 in float16, against 103.9 and 165.1 for greedy in the benchmark. That figure also includes decoding and printing the text.
 14. **Streaming text.** The whole reply is decoded each token and only the new suffix is printed, because one character can span several tokens. If the text ends in U+FFFD (incomplete character) printing waits. Checked with Chinese text.
 15. **Default dtype float32.** It is the mode verified against the reference (diff about 3.6e-4) and 2 GB is fine on this machine. `--dtype float16` is opt-in; numbers below.
 16. **RMSNorm always computed in float32** (see bug 1).
 17. **Generation computes logits for the last position only** (`forward(..., last_only=True)`). The output head is a 896 x 151,936 matmul per position and only the last position picks the next token. `forward` without the flag still returns every position, which the logit-match test needs.
 18. **Attention reads the cache padded to a multiple of 64 tokens.** With S growing by one each step, every step gives MPS tensors of a new shape, which it handles more slowly. Rounding S up to a multiple of 64 keeps shapes fixed for 64 steps. The causal mask already hides every position after the current token, so the extra slots (zeros, or old data after `/reset`) contribute exactly nothing; a test fills them with junk and checks the logits are bit-identical. Gain: 9 to 13% decode on MPS, none on CPU. Cost: up to 63 masked positions of wasted arithmetic per layer. Larger padding was slower (see the profiling table).
+20. **Each step queues the next forward pass before waiting for the current token.** A GPU runs work in the background; reading a value from it blocks until that value is ready, and (measured) the queued work only really gets going when something waits on it. The old loop read the token with a blocking call and then queued the next step, so CPU-side work and GPU work happened one after the other. The new loop starts a non-blocking copy of the token to the CPU, records a marker (`torch.Event`) in the device's queue, queues the next forward pass, and then waits only up to the marker. The GPU finishes token n while the CPU has already handed it step n+1. Gain on MPS: 75.8 to 103.9 tok/s in float32, 97.5 to 165.1 in float16, same tokens. No change on CPU, where every operation finishes before the next line runs. Costs: one forward pass is wasted when a stop token appears (it is undone, decision 9), and sampling had to move onto the device (decision 13). This is the same idea transformers uses on MPS (it defers its stop check by one step).
 19. **User text cannot create control tokens.** The template parts are encoded normally; the user's message is encoded with `encode_special_tokens = True`, so a typed `<|im_end|>` becomes ordinary text tokens (see bug 5).
 
-## Tests (`.venv/bin/python -m pytest -q`, 17 pass)
+## Tests (`.venv/bin/python -m pytest -q`, 18 pass)
 - `test_logits.py`: our logits vs `transformers` Qwen2 in float32 on a 19-token prompt. Max abs diff 3.59e-4 on CPU, 3.31e-4 on MPS (logit range -19.1 to 22.1). Same argmax at every position. Command: `pytest tests/test_logits.py -s -q` (run at commit a3ffd8d).
 - `test_logits.py`: float16 stays within 1.0 of float32 (guards bug 1). `last_only=True` equals the last row of the full logits.
 - `test_chat.py`: our ChatML strings equal the official chat template; `tokenizers` gives the same ids as the reference tokenizer. Encoding a turn in parts gives the same ids as encoding it whole; an injected `<|im_end|>` / `<|im_start|>system` adds no control tokens.
-- `test_cache.py`: greedy tokens with cache == without cache; second turn on a reused cache == whole conversation re-run without cache; exceeding the limit raises and leaves the cache untouched; junk in unused cache slots does not change the logits.
+- `test_cache.py`: greedy tokens with cache == without cache; second turn on a reused cache == whole conversation re-run without cache; exceeding the limit raises and leaves the cache untouched; junk in unused cache slots does not change the logits; after a reply that ends on a stop token the cache length equals prompt + reply (the stop token fed ahead of time is taken back out).
 - `test_sampling.py`: top-k, top-p boundaries, temperature, repetition penalty, greedy, draws only from allowed tokens.
 - One-off checks, not kept as tests (run at commit 223ad4c, MPS float32): logits against the reference on a 1,500-token prompt, max abs diff 0.0003 and the same top token at 1,500 of 1,500 positions; cache filled in three chunks (1000 + 400 + 100 tokens) against one full pass, max diff 0.0000.
 
 ## Benchmarks
-Commands, at commit 89c71f1 (load average about 1.1):
+Commands, at commit bd58948 (load average about 1.9 to 2.9):
 `.venv/bin/python bench.py [--device D] [--dtype T] --new-tokens 256`
 `.venv/bin/python tests/reference_speed.py [--device D] [--dtype T] --new-tokens 256` (last column)
 
@@ -85,21 +86,45 @@ Greedy, 42-token prompt, exactly 256 new tokens (stop tokens ignored), after a w
 
 | Device | dtype | Weights | No cache | KV cache decode | Speed-up | Prefill 42 tokens | First token after | Same tokens as no cache | transformers `generate` |
 |---|---|---|---|---|---|---|---|---|---|
-| MPS | float32 | 1.98 GB | 23.7 tok/s | 75.8 tok/s | 3.2x | 21 ms (2001 tok/s) | 34 ms | yes | 114.2 tok/s |
-| MPS | float16 | 0.99 GB | 39.8 tok/s | 97.5 tok/s | 2.5x | 16 ms (2688 tok/s) | 25 ms | yes | 190.8 tok/s |
-| MPS | bfloat16 | 0.99 GB | 39.5 tok/s | 96.1 tok/s | 2.4x | 16 ms (2652 tok/s) | 25 ms | no | 190.4 tok/s |
-| CPU | float32 | 1.98 GB | 8.5 tok/s | 56.2 tok/s | 6.6x | 59 ms (711 tok/s) | 76 ms | yes | 53.7 tok/s |
+| MPS | float32 | 1.98 GB | 23.2 tok/s | 103.9 tok/s | 4.5x | 22 ms (1952 tok/s) | 34 ms | yes | 113.2 tok/s |
+| MPS | float16 | 0.99 GB | 39.6 tok/s | 165.1 tok/s | 4.2x | 16 ms (2592 tok/s) | 22 ms | yes | 190.3 tok/s |
+| MPS | bfloat16 | 0.99 GB | 39.5 tok/s | 164.8 tok/s | 4.2x | 15 ms (2715 tok/s) | 22 ms | no | 189.6 tok/s |
+| CPU | float32 | 1.98 GB | 8.6 tok/s | 56.3 tok/s | 6.6x | 59 ms (713 tok/s) | 76 ms | yes | 55.6 tok/s |
 
 - The transformers figure is end to end (its prefill included); ours is decode only. Including our prefill changes our figure by under 1%.
-- No cache slows down as the reply grows. MPS float32: 30.1 tok/s for the first 128 tokens, 19.5 for the second 128. CPU: 11.7 then 6.6.
+- No cache slows down as the reply grows. MPS float32: 29.5 tok/s for the first 128 tokens, 19.2 for the second 128. CPU: 11.7 then 6.8.
 - The speed-up depends on length: the longer the sequence, the more the cache saves.
 - KV cache size: 101 MB (float32) or 50 MB (half precision) for 4096 tokens.
 - Run-to-run noise: before the median-of-3 change, separate runs of MPS float32 gave 53.0 and 65.3 tok/s decode. Treat differences under about 15% as noise.
 
+How decode speed moved (KV cache decode, tok/s, same benchmark):
+
+| Commit | Change | MPS float32 | MPS float16 | CPU float32 |
+|---|---|---|---|---|
+| 5df6715 | first benchmark | 63.7 | 84.9 | 56.6 |
+| 5618708 | output head on the last position only | 69.0 | 84.9 | 56.5 |
+| 89c71f1 | attention over the cache padded to 64 | 75.8 | 97.5 | 56.2 |
+| bd58948 | queue the next step before waiting | 103.9 | 165.1 | 56.3 |
+| | transformers `generate`, for reference | 113.2 | 190.3 | 55.6 |
+
+The first row was measured with other apps busy (load average about 3.7), so part of its gap to the second row is noise.
+
 ### Against the reference implementation
-- CPU: ours matches it (56.2 against 53.7 tok/s, within noise).
-- MPS: the reference is 1.5x faster in float32 and 2.0x faster in half precision.
-- The reference uses PyTorch's fused attention kernel (`config._attn_implementation` is `sdpa`). We write attention as separate operations on purpose.
+- CPU: ours matches it (56.3 against 55.6 tok/s).
+- MPS: ours reaches 92% of it in float32 (103.9 against 113.2) and 87% in half precision (165.1 against 190.3).
+- Before the work described below it was 1.5x behind in float32 and 2.0x behind in half precision (75.8 against 114.2, 97.5 against 190.8, at commit 89c71f1).
+- What is left is the fused attention kernel, which we do not use on purpose. Swapping it into the current engine (one-off test) gave 106.8 tok/s in float32 and 187.6 in float16, against 113.2 and 190.3 for the reference. So in half precision the kernel accounts for all of the remaining gap; in float32 about 6% is still unexplained.
+
+### Finding the rest of the gap (one-off experiments on MPS, float32 unless noted; scratch scripts, not in the repo)
+The question after the profiling below: the reference was still 1.5 to 2x faster, and the fused kernel explained only part of it. Steps, in order:
+
+1. **Is the reference's model code faster?** No. Calling the reference model one token at a time in our own loop: 11.7 ms per token with its fused kernel, 15.6 to 17.4 ms with its plain ("eager") attention. Ours at that point: 12.9 ms. But its `generate` took 8.8 ms. So the difference was in the loop around the model.
+2. **Does reading the token back less often help?** No. Reading every 2, 4, 8, 16 steps or never: 13.2, 14.1, 14.0, 14.5, 15.3 ms (ours), no better than every step (12.9).
+3. **Does the GPU work on queued steps while the CPU does something else?** No. Queue a step, then idle for 0 to 12 ms before the blocking read: the read still blocked for 10.1 to 12.8 ms. The queued work was not finishing in the background.
+4. **Does `generate` skip the per-token read?** No. It reads a scalar 1.01 times per token, but that read takes 0.004 ms: the value is already there. A streamer that pulls every token to the CPU made no difference (110.5 against 110.8 tok/s).
+5. **Is it the arguments `generate` passes?** No. Replaying its exact arguments (its cache object, `logits_to_keep`, `position_ids`) in a manual loop: 11.8 to 12.2 ms.
+6. **Where does `generate` wait, then?** A Python-level profile (cProfile) showed one call to `torch.Event.synchronize` per token, 3.7 ms. The source (`transformers/generation/utils.py`) defers the stop decision by one step on MPS: non-blocking copy of the token to the CPU, record an event, run the next forward pass, then wait on the earlier event.
+7. **Does the same pattern work in our engine?** Yes. Same tokens, 15.6 to 10.9 ms per token in float32 and 11.5 to 6.7 in float16 in the test (machine busy, load average about 7). Built in as decision 20.
 
 ### Where decode time goes (MPS, one-off profiling; scripts were scratch files and are not in the repo)
 Method: prefill the benchmark prompt, then time 150 to 200 single-token decode steps. Before any change one token took about 14.5 ms in float32 and 11.6 ms in float16.
@@ -136,8 +161,9 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 | PyTorch's fused `scaled_dot_product_attention` | 10.9 / 8.0 | no, on purpose |
 
 - The fused kernel would bring decode to about 92 tok/s in float32 and 125 in half precision. Not used: writing attention out is the point of the assignment.
-- Even with it we would be behind the reference (92 against 114, 125 against 191). That remainder is not explained.
-- Result of the work: decode went from 69.0 to 75.8 tok/s in float32 and from 84.9 to 97.5 in float16 (benchmark at commits 5618708 and 89c71f1, both at load average about 1.1 to 1.2).
+- Even with it we would have been behind the reference (92 against 114, 125 against 191).
+- Result of this part: decode went from 69.0 to 75.8 tok/s in float32 and from 84.9 to 97.5 in float16 (benchmark at commits 5618708 and 89c71f1, both at load average about 1.1 to 1.2).
+- The numbers in this section are with the old blocking loop. "Even with it we would be behind" was explained afterwards: see "Finding the rest of the gap" above.
 
 ### Before and after `last_only` (same command, commit 5df6715 against 5618708)
 | Device | dtype | Prefill before | Prefill after | No cache before | No cache after | Decode before | Decode after |
@@ -164,7 +190,8 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 - Every decode step reads every weight matrix once: 1.98 GB in float32, half that in half precision. The MLP and output head part of the time scales with those bytes. This looks memory-bound, not arithmetic-bound (inferred from the timings, not measured directly).
 - A pass costs nearly the same for 1 token as for 42 (about 13 ms against 21 ms on MPS float32). That is why prefill is fast per token, why the cache pays off, and why servers batch requests: more sequences in the same pass are cheap. Not relevant for one user.
 - It is also why CPU and MPS are close for single-token decode while MPS is about 2.7x faster when a pass carries many tokens (no cache, prefill).
-- Correction: an earlier version of these notes said decode was limited by per-operation dispatch overhead. The profile disproved that: CPU-side dispatch is about 1 microsecond per operation. The cost sits in the weight reads and in how MPS executes the attention operations.
+- The GPU works in the background and a blocking read is where the program waits for it. How the loop orders "queue more work" and "wait for a value" changed decode speed by 37% (float32) and 69% (float16) with no change to the model code.
+- Correction: an earlier version of these notes said decode was limited by per-operation dispatch overhead. The profile disproved that: CPU-side dispatch is about 1 microsecond per operation. The cost sits in the weight reads, in how MPS executes the attention operations, and in the ordering of queueing and waiting.
 
 ## Bugs hit
 1. **float16 gave wrong output.** First float16 benchmark: max logit diff 24.2 vs float32, 0 of 256 greedy tokens identical, and only 10 of 42 argmax positions agreed. Cause: RMSNorm squares its input, values in the residual stream reach about 1,700 (measured in float32: 827 entering layer 3, max 1,711), and 1,700 squared is over float16's maximum of 65,504. Fix: compute RMSNorm in float32 and cast back (commit 5df6715). After: diff 0.396, 256 of 256 identical. float32 results unchanged.
@@ -172,7 +199,7 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 3. **Stale `/stats` after `/reset`.** It still showed the previous turn. Fixed to clear it.
 4. **Benchmark noise.** Single decode runs varied 53 to 65 tok/s. Changed to median of 3.
 5. **User text could inject control tokens.** Typing `<|im_end|>` in a message produced the real end-of-turn token (id 151645), so a user could close their turn and fake a system message. Found by encoding `hello <|im_end|> there` and looking at the ids. Fix: encode the user's text with control tokens switched off (commit 6298285), with a test.
-6. **Wrong explanation of decode speed.** See the correction under "What the numbers mean". Found by comparing against transformers `generate`, which was 1.5 to 2.2x faster on MPS, and then profiling.
+6. **Wrong explanation of decode speed, and a slow loop.** See the correction under "What the numbers mean" and "Finding the rest of the gap". Found by comparing against transformers `generate`, which was 1.5 to 2.2x faster on MPS, then profiling, then reading how `generate` waits for the GPU. Fix: decision 20 (commit bd58948).
 
 ## Deliberately not built, and why
 - **Paged attention (vLLM).** It manages KV memory in blocks so many sequences of unknown length can share a GPU without fragmentation. Here there is one sequence and one contiguous preallocated buffer, so there is nothing to page.
@@ -182,13 +209,14 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 - **Sliding context window.** See decision 11.
 
 ## Known limits and possible next steps
-- On MPS the reference implementation decodes 1.5 to 2x faster. The known part of the gap is its fused attention kernel; the rest is unexplained (see the profiling section).
+- On MPS the reference implementation is still 8 to 13% faster. That is its fused attention kernel, which we leave out on purpose; about 6% in float32 is unexplained.
+- The speculative step (decision 20) is tested for stop tokens and checked by hand for Ctrl-C, but not on CUDA, where `torch.Event` also exists.
 - Must be run from the repo root (`weights/` is a relative path).
 - One conversation per process. No saving of history.
 - Ctrl-C was tested by a script that drives the chat through a pseudo-terminal and sends the Ctrl-C key mid-reply: the reply stops with `[stopped]`, the next question is answered with the conversation intact, and Ctrl-C at the prompt exits with code 0. Not kept as an automated test.
 
 ## Progress
-All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 20:10 SGT). The day labels are the plan's milestones.
+All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 20:45 SGT). The day labels are the plan's milestones.
 
 | Milestone | Commit | Step |
 |---|---|---|
@@ -205,3 +233,4 @@ All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 20:10 SGT).
 | Day 3 | 5618708 | output head runs on the last position only; before/after measured |
 | Day 3 | 6298285 | user text can no longer create control tokens |
 | Day 3 | 89c71f1 | compared against transformers, profiled decode, padded attention; reference speed script |
+| Day 3 | bd58948 | found why transformers was faster; queue the next step before waiting; sampling on the device |
