@@ -9,7 +9,7 @@ from engine.model import ContextFull, KVCache, Model, pick_device
 
 
 def greedy(logits):
-    return int(logits.argmax())
+    return logits.argmax().view(1)
 
 
 @pytest.fixture(scope="module")
@@ -63,3 +63,13 @@ def test_unused_cache_slots_do_not_leak(model, tok):
     dirty.v.fill_(-45.0)
     assert torch.equal(model.forward(x, dirty), clean)
     assert torch.allclose(clean, model.forward(x), atol=1e-3)  # and it agrees with the no-cache path
+
+
+def test_stop_token_is_not_left_in_the_cache(model, tok):
+    """generate() feeds each token before it knows its value; a stop token must be taken back out."""
+    stop = {tok.token_to_id(t) for t in STOP_TOKENS}
+    ids = tok.encode(system_block() + user_turn("Say hi in three words.")).ids
+    cache = KVCache(model)
+    reply = list(generate(model, cache, ids, stop, greedy, max_new_tokens=100))
+    assert len(reply) < 100  # it stopped on a stop token, not on the length limit
+    assert cache.len == len(ids) + len(reply)

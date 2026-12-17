@@ -21,13 +21,15 @@ def chat(args):
     stop_ids = {tok.token_to_id(t) for t in STOP_TOKENS}
     model = Model(device=args.device, dtype=getattr(torch, args.dtype), max_len=args.max_len)
     cache = KVCache(model)  # lives for the whole conversation
-    seen = []  # every token id in the conversation, for the repetition penalty
+    # Which tokens have appeared in the conversation, for the repetition penalty.
+    seen = torch.zeros(model.cfg.vocab_size, dtype=torch.bool, device=args.device)
     stats = "no turns yet"
     print(f"\rQwen2.5-0.5B-Instruct on {args.device} ({args.dtype}), context {args.max_len} tokens. /reset  /stats  /quit")
 
     def pick(logits):
-        return sample(logits, seen, args.temperature, top_k=args.top_k, top_p=args.top_p,
-                      repetition_penalty=args.repetition_penalty)
+        next_id = sample(logits, seen, args.temperature, args.top_k, args.top_p, args.repetition_penalty)
+        seen[next_id] = True  # marked on the device, without reading the id back
+        return next_id
 
     while True:
         try:
@@ -39,7 +41,7 @@ def chat(args):
             return
         if text == "/reset":
             cache.len = 0  # old entries are simply overwritten later
-            seen.clear()
+            seen.zero_()
             stats = "no turns yet"
             print("[conversation cleared]")
             continue
@@ -57,7 +59,7 @@ def chat(args):
             print(f"[context full: this message needs {len(new_ids)} tokens and {free} of "
                   f"{model.max_len} are free. /reset starts a new conversation.]")
             continue
-        seen.extend(new_ids)
+        seen[new_ids] = True
 
         print("qwen> ", end="", flush=True)
         reply, printed = [], 0
@@ -67,7 +69,6 @@ def chat(args):
                 if not reply:
                     first = time.perf_counter()
                 reply.append(token)
-                seen.append(token)
                 # Decode the whole reply each time: one character can span several tokens.
                 # U+FFFD at the end means a character is still incomplete, so wait.
                 shown = tok.decode(reply)
