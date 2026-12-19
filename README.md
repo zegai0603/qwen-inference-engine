@@ -37,7 +37,7 @@ Tests and benchmark:
 
 ## How it works
 
-A message goes through the files in this order:
+A message goes through these files:
 
 | File | What it does |
 | --- | --- |
@@ -66,7 +66,7 @@ Cost attached to each decision if applicable.
 7. **Attention reads the cache in blocks of 64 tokens:** MPS (PyTorch GPU for Mac) is faster when tensor shapes stay the same between steps. The causal mask already hides the unused slots, so the output is identical. **Gain:** 9 to 13% faster on MPS, nothing on CPU.
 8. **No sliding window:** When a request or reply hits the context limit in a conversation, a message that does not fit is refused and a reply that hits the limit is cut off, each with a clear notice. If we drop the old tokens at the start of the conversation, that would invalidate every cached key and value after them
 9. **User text cannot create control tokens:** The template is encoded normally with control tokens allowed, but the user's text is encoded with control tokens switched off. This is so that typing `<|im_end|>` cannot end the turn or fake a system message. **Cost:** three tokenizer calls per turn.
-10. **Sampling runs on the GPU:** Default settings come from the model's own config (temperature 0.7, top-k 20, top-p 0.8, repetition penalty 1.1). Python never looks at a number while a token is being picked, which is what lets the loop queue the next step early (5.). For that reason top-p does not remove the tokens it cuts. It sets their probability to zero, so the tensor keeps the same size.
+10. **Sampling runs on the GPU:** Default settings match the model's own config (temperature 0.7, top-k 20, top-p 0.8, repetition penalty 1.1). Python never looks at a number while a token is being picked, which is what lets the loop queue the next step early (5.). For that reason top-p does not remove the tokens it cuts. It sets their probability to zero, so the tensor keeps the same size.
 11. **float32 is the default:** Mode selected for more direct comparison with the reference. float16 can be configured via a flag and it is also about 60% faster on MPS.
 12. **Not built: continuous batching and paged attention.** Both solve problems of serving many users, which I assume is out of scope for this assignment. Batching is also not built, but its gains are measured below in an experiment.
 
@@ -87,10 +87,10 @@ Tokens generated per second, higher is better. The last column is Hugging Face `
 | MPS | float16 | 39.6 | 165.1 | 190.3 |
 | CPU | float32 | 8.6 | 56.3 | 55.6 |
 
-Measured on an Apple M5 Pro: greedy decoding, 42-token prompt, 256 new tokens, median of 3 runs.
+Measured on an Apple M5 Pro: greedy decoding, 42-token prompt, 256 new tokens, median of 3 runs (the no-cache column is one run).
 
 - **The KV cache speeds up generation by 4 to 7 times.** Without it, every new token reprocesses the whole sequence, which means longer time needed as replies grow.
-- **Changing the loop order made MPS 1.4 to 1.6 times faster.** Decode went from 72.7 to 101.6 tok/s in float32. The idea came from profiling `transformers`, which queues the next step before it waits for the current token. (5. in Design Choices)
+- **Changing the loop order made MPS 1.4 to 1.7 times faster.** Decode went from 72.7 to 101.6 tok/s in float32. The idea came from profiling `transformers`, which queues the next step before it waits for the current token. (5. in Design Choices)
 - **On MPS the engine is still 8 to 13% slower than `transformers`.** Most of that is PyTorch's fused attention call, which this engine does not use. On CPU the two are equal. (6. in Design Choices)
 - **float16 is about 60% faster than float32 on MPS and gave the same output.** All 256 greedy tokens were identical.
 
@@ -141,7 +141,7 @@ Commits:
 5. Sampling, then the streaming multi-turn chat. (74d1dbd, 96d312f)
 6. Benchmark, and the float16 and bfloat16 comparison. (417c6e2, 5df6715)
 7. Comparison with `transformers`: profiling, then the new loop order. (89c71f1, bd58948)
-8. A clean-install check from this README, which found four rough edges. (3f8088c)
+8. A clean-install check from the run instructions, which found four rough edges. (3f8088c)
 9. The experiments, so the main numbers can be rerun. (993d94e, 9063158)
 
 Decode speed after each change, in tok/s with the KV cache:
@@ -153,6 +153,8 @@ Decode speed after each change, in tok/s with the KV cache:
 | Attention over the cache in blocks of 64 (89c71f1) | 75.8 | 97.5 | 56.2 |
 | Queue the next step before waiting (bd58948) | 103.9 | 165.1 | 56.3 |
 | transformers `generate`, for reference | 113.2 | 190.3 | 55.6 |
+
+The first row was measured with other apps busy, so most of the step from 63.7 to 69.0 is noise.
 
 What did not work:
 
