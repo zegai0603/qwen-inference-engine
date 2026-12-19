@@ -45,7 +45,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 | `engine/__main__.py` | 109 | CLI chat loop |
 | `bench.py` | 84 | benchmark |
 | `tests/` | 4 files | 18 tests |
-| `experiments/` | 5 files, 287 lines | reproducible measurements behind the claims below; not part of the engine |
+| `experiments/` | 6 files, 319 lines | reproducible measurements behind the claims below; not part of the engine |
 | `tests/reference_speed.py` | 46 | not a test: times transformers `generate` on the same prompt |
 
 ## Decisions and why
@@ -171,8 +171,24 @@ A copy of the forward pass with a batch dimension in front. Every conversation g
 - One step for 1 conversation and one step for 8 cost nearly the same on MPS (9.66 ms against 12.87 ms in float32). Each step reads every weight once whatever the batch size, so the weight reads are shared.
 - Total throughput rises about 10x at 32 conversations; each conversation gets slower (103.5 to 33.0 tok/s in float32). That is the throughput against latency trade-off of batching.
 - KV cache memory: 24.0 KB per token per conversation in float32 (2 tensors x 24 layers x 2 heads x 64 x 4 bytes), 12.0 KB in half precision. A full 4096-token conversation is 101 MB. With 14 key/value heads instead of 2 it would be 7 times that.
-- Not explained: on CPU, going from 1 to 2 conversations makes a step 2.6x slower (17.99 ms to 46.58 ms), so 2 conversations are slower in total than 1. From 2 to 32 the step time barely grows. Not investigated.
+- On CPU, going from 1 to 2 conversations makes a step 2.6x slower (17.99 ms to 46.58 ms), so 2 conversations are slower in total than 1. From 2 to 32 the step time barely grows. Cause found in experiment 5: batching on CPU pays from 4 conversations up.
 - What this does not cover: conversations of different lengths (needs padding and a per-conversation mask), requests joining and leaving a running batch (continuous batching), and memory shared in blocks between conversations (paged attention). The experiment measures the gain those are built to capture.
+
+**5. CPU multiply by number of rows.** `.venv/bin/python -m experiments.cpu_rows` (commit 9063158, 19 Dec 2026, load average about 1.3)
+Explains the CPU column above. Times `x @ W.T` for a weight the size of the output layer (151936 x 896) and 1 to 32 rows of `x`, next to doing the same rows one at a time. Median of 30.
+
+| Rows | `x @ W.T` | one row at a time |
+|---|---|---|
+| 1 | 2.45 ms | 2.50 ms |
+| 2 | 10.78 ms | 5.33 ms |
+| 4 | 10.80 ms | 9.91 ms |
+| 8 | 10.76 ms | 19.83 ms |
+| 32 | 11.07 ms | 79.85 ms |
+
+- One row is fast. Two rows or more cost 4.4x as much, and then the cost stays flat up to 32 rows. PyTorch's CPU maths on this Mac is Apple's Accelerate library; with one row the multiply is a matrix times a vector, with more it is a matrix times a matrix, and that routine has a fixed cost that depends on the size of the weight, not on the number of rows.
+- A one-off profile of the batched decode step confirms that this is the whole jump. The step makes 169 weight multiplies. They take 14.1 ms of an 18.2 ms step for 1 conversation, 41.7 ms of 46.2 ms for 2 and 42.7 ms of 52.9 ms for 8. Nothing else in the step changes by more than a millisecond between 1 and 2.
+- So on CPU a batch of 2 or 3 loses and a batch of 4 or more wins (83.1 tok/s total at 4 against 55.6 at 1). For 2 rows, doing them one at a time would be twice as fast as the batched multiply (5.33 ms against 10.78 ms). Not applied: the experiment is there to measure, and the engine has no batch dimension.
+- Not checked: why Accelerate's matrix-times-matrix routine has that fixed cost. My guess is that it rearranges the large matrix into blocks before multiplying, which costs the same whatever the number of rows. MPS does not show the jump (9.66 ms to 10.11 ms from 1 to 2).
 
 ### Where decode time goes (MPS, one-off profiling; scripts were scratch files and are not in the repo)
 Method: prefill the benchmark prompt, then time 150 to 200 single-token decode steps. Before any change one token took about 14.5 ms in float32 and 11.6 ms in float16.
@@ -290,3 +306,4 @@ All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT).
 | Day 3 | bd58948 | found why transformers was faster; queue the next step before waiting; sampling on the device |
 | Day 3 | 3f8088c | fresh-clone check; CLI rough edges; numpy added |
 | Day 3 | 993d94e | `experiments/`: the main measurements as rerunnable scripts, and batched decode |
+| 19 Dec | 9063158 | `experiments/cpu_rows.py`: why 2 conversations on CPU are slower than 1 |
