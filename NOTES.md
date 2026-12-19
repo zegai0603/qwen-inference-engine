@@ -9,7 +9,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 .venv/bin/python -m engine chat                      # streaming multi-turn chat
 .venv/bin/python -m engine chat --dtype float16      # half the memory, faster on MPS
 .venv/bin/python -m engine chat --device cpu --temperature 0
-.venv/bin/python -m pytest -q                        # 18 tests
+.venv/bin/python -m pytest -q                        # 19 tests
 .venv/bin/python bench.py --new-tokens 256           # benchmark
 .venv/bin/python tests/reference_speed.py            # same benchmark on Hugging Face transformers, as a yardstick
 ```
@@ -44,7 +44,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 | `engine/chat.py` | 39 | ChatML strings; encoding a user turn without letting it create control tokens |
 | `engine/__main__.py` | 109 | CLI chat loop |
 | `bench.py` | 84 | benchmark |
-| `tests/` | 4 files | 18 tests |
+| `tests/` | 5 files | 19 tests |
 | `experiments/` | 6 files, 319 lines | reproducible measurements behind the claims below; not part of the engine |
 | `tests/reference_speed.py` | 46 | not a test: times transformers `generate` on the same prompt |
 
@@ -70,7 +70,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 19. **User text cannot create control tokens.** The template parts are encoded normally; the user's message is encoded with `encode_special_tokens = True`, so a typed `<|im_end|>` becomes ordinary text tokens (see bug 5).
 20. **Each step queues the next forward pass before waiting for the current token.** A GPU runs work in the background; reading a value from it blocks until that value is ready, and (measured) the queued work only really gets going when something waits on it. The old loop read the token with a blocking call and then queued the next step, so CPU-side work and GPU work happened one after the other. The new loop starts a non-blocking copy of the token to the CPU, records a marker (`torch.Event`) in the device's queue, queues the next forward pass, and then waits only up to the marker. The GPU finishes token n while the CPU has already handed it step n+1. Gain on MPS: 75.8 to 103.9 tok/s in float32, 97.5 to 165.1 in float16, same tokens. No change on CPU, where every operation finishes before the next line runs. Costs: one forward pass is wasted when a stop token appears (it is undone, decision 9), and sampling had to move onto the device (decision 13). This is the same idea transformers uses on MPS (it defers its stop check by one step).
 
-## Tests (`.venv/bin/python -m pytest -q`, 18 pass)
+## Tests (`.venv/bin/python -m pytest -q`, 19 pass)
 - `test_logits.py`: our logits vs `transformers` Qwen2 in float32 on a 19-token prompt. Max abs diff 3.59e-4 on CPU, 3.31e-4 on MPS (logit range -19.1 to 22.1). Same argmax at every position. Command: `pytest tests/test_logits.py -s -q` (run at commit a3ffd8d).
 - `test_logits.py`: float16 stays within 1.0 of float32 (guards bug 1). `last_only=True` equals the last row of the full logits.
 - `test_chat.py`: our ChatML strings equal the official chat template; `tokenizers` gives the same ids as the reference tokenizer. Encoding a turn in parts gives the same ids as encoding it whole; an injected `<|im_end|>` / `<|im_start|>system` adds no control tokens.
@@ -270,6 +270,7 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
    - A reply that reached `--max-new-tokens` ended with no notice. Now it says so.
    - `--max-len` accepted any number. Now it must be between 2 and 32768 (`max_position_embeddings`, the context the model was trained for).
    - The same run confirmed: the downloaded weight file has the same SHA-256 as the one used in development, chat works with only the runtime requirements, 18 tests pass.
+8. **Bad flag values crashed.** `--top-k 0`, `--top-p 0`, `--repetition-penalty 0` and `--max-len -5` gave a traceback, and `--temperature -1` gave nonsense. Found by an independent review on 19 Dec. Fix: the chat checks the values before loading the model and exits with one line naming the flag (commit 4a02b35), with a test (`tests/test_cli.py`).
 
 ## Deliberately not built, and why
 - **Paged attention (vLLM).** It manages KV memory in blocks so many sequences of unknown length can share a GPU without fragmentation. Here there is one sequence and one contiguous preallocated buffer, so there is nothing to page.
@@ -286,7 +287,7 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 - Ctrl-C was tested by a script that drives the chat through a pseudo-terminal and sends the Ctrl-C key mid-reply: the reply stops with `[stopped]`, the next question is answered with the conversation intact, and Ctrl-C at the prompt exits with code 0. Not kept as an automated test.
 
 ## Progress
-Built in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT), plus one experiment on 19 Dec.
+Built in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT), plus one experiment and one CLI fix on 19 Dec.
 
 | Commit | Step |
 |---|---|
@@ -307,3 +308,4 @@ Built in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT), plus one exper
 | 3f8088c | fresh-clone check; CLI rough edges; numpy added |
 | 993d94e | `experiments/`: the main measurements as rerunnable scripts, and batched decode |
 | 9063158 | `experiments/cpu_rows.py`: why 2 conversations on CPU are slower than 1 |
+| 4a02b35 | bad flag values are rejected with a message, with a test |
