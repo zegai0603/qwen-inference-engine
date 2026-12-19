@@ -1,6 +1,6 @@
-# NOTES (working record, raw material for the README)
+# NOTES (working log)
 
-Facts only: decisions, measured numbers with the command that produced them, bugs, progress.
+Claude's working log from the build: decisions, measured numbers with the command that produced them, bugs and progress. The README is the summary.
 
 ## How to run (all from the repo root)
 ```
@@ -33,7 +33,7 @@ uv venv --python 3.13 .venv && uv pip install -r requirements-dev.txt   # or pyt
 - Borrowed: PyTorch for tensor maths (matmul, softmax, silu, topk, multinomial), `safetensors` to read the weight file, `tokenizers` for text <-> token ids.
 - Ours: config loading, every layer of the forward pass, RoPE, GQA attention, KV cache, sampling, generation loop, chat template, CLI, benchmark.
 - No `nn.Module`, `nn.Linear` or `scaled_dot_product_attention`. The weights stay in a dict under their original names and each layer is written as explicit matmuls.
-- `transformers` appears in `tests/` only, as the reference to compare against. The engine never imports it.
+- `transformers` appears only in `tests/` and `experiments/`, as the reference to compare against. The engine never imports it.
 
 ## Files
 | File | Lines | What it holds |
@@ -240,7 +240,7 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 - Caveat: the "before" runs had other apps busy (load average about 3.7 against 1.2). The MPS float32 decode change (63.7 to 69.0) is probably that, not the code. CPU and float16 decode did not move.
 - One short CPU float16 run before this change (`--device cpu --dtype float16 --new-tokens 32`): 73.1 tok/s decode, prefill 134 ms, no cache 5.5 tok/s. Only 32 tokens, so not comparable with the table rows.
 
-### Day 3 extra: half precision vs float32 on MPS (same command, non-float32 runs print the comparison; same result before and after `last_only`)
+### Half precision vs float32 on MPS (same command, non-float32 runs print the comparison; same result before and after `last_only`)
 | dtype | Max abs logit diff vs float32 (42-token prompt) | Greedy tokens identical to float32 |
 |---|---|---|
 | float16 | 0.396 | 256 of 256 |
@@ -286,24 +286,24 @@ Changes tried, decode ms per token on MPS (float32 / float16 where both were mea
 - Ctrl-C was tested by a script that drives the chat through a pseudo-terminal and sends the Ctrl-C key mid-reply: the reply stops with `[stopped]`, the next question is answered with the conversation intact, and Ctrl-C at the prompt exits with code 0. Not kept as an automated test.
 
 ## Progress
-All of this was done in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT). The day labels are the plan's milestones.
+Built in one sitting on 17 Dec 2026 (commits 18:24 to 23:53 SGT), plus one experiment on 19 Dec.
 
-| Milestone | Commit | Step |
-|---|---|---|
-| Day 1 | 9214505 | venv, pinned deps, weight download script |
-| Day 1 | a3ffd8d | forward pass in plain tensor ops; logits match the reference |
-| Day 1 | b34d919 | ChatML strings, tested against the official template |
-| Day 1 | 7f03745 | greedy generation with no cache (baseline) |
-| Day 2 | 90434b8 | preallocated KV cache, prefill + decode, equality tests |
-| Day 2 | 74d1dbd | sampler with edge-case tests |
-| Day 2 | 96d312f | streaming CLI: multi-turn cache reuse, /reset, /stats, context-limit errors |
-| Day 2 | 417c6e2 | benchmark script |
-| Day 3 | 5df6715 | float16 overflow found and fixed; dtype flag; precision comparison |
-| Day 3 | a4b8068 | greedy applies repetition penalty; missing-weights message |
-| Day 3 | 5618708 | output head runs on the last position only; before/after measured |
-| Day 3 | 6298285 | user text can no longer create control tokens |
-| Day 3 | 89c71f1 | compared against transformers, profiled decode, padded attention; reference speed script |
-| Day 3 | bd58948 | found why transformers was faster; queue the next step before waiting; sampling on the device |
-| Day 3 | 3f8088c | fresh-clone check; CLI rough edges; numpy added |
-| Day 3 | 993d94e | `experiments/`: the main measurements as rerunnable scripts, and batched decode |
-| 19 Dec | 9063158 | `experiments/cpu_rows.py`: why 2 conversations on CPU are slower than 1 |
+| Commit | Step |
+|---|---|
+| 9214505 | venv, pinned deps, weight download script |
+| a3ffd8d | forward pass in plain tensor ops; logits match the reference |
+| b34d919 | ChatML strings, tested against the official template |
+| 7f03745 | greedy generation with no cache (baseline) |
+| 90434b8 | preallocated KV cache, prefill + decode, equality tests |
+| 74d1dbd | sampler with edge-case tests |
+| 96d312f | streaming CLI: multi-turn cache reuse, /reset, /stats, context-limit errors |
+| 417c6e2 | benchmark script |
+| 5df6715 | float16 overflow found and fixed; dtype flag; precision comparison |
+| a4b8068 | greedy applies repetition penalty; missing-weights message |
+| 5618708 | output head runs on the last position only; before/after measured |
+| 6298285 | user text can no longer create control tokens |
+| 89c71f1 | compared against transformers, profiled decode, padded attention; reference speed script |
+| bd58948 | found why transformers was faster; queue the next step before waiting; sampling on the device |
+| 3f8088c | fresh-clone check; CLI rough edges; numpy added |
+| 993d94e | `experiments/`: the main measurements as rerunnable scripts, and batched decode |
+| 9063158 | `experiments/cpu_rows.py`: why 2 conversations on CPU are slower than 1 |
