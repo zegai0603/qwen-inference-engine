@@ -31,8 +31,9 @@ Tests and benchmark:
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt  # adds pytest and transformers
-.venv/bin/python -m pytest -q                  # 18 tests
+.venv/bin/python -m pytest -q                  # 19 tests
 .venv/bin/python bench.py --new-tokens 256     # add --device cpu or --dtype float16
+.venv/bin/python tests/reference_speed.py --new-tokens 256   # the transformers column, same flags
 ```
 
 ## How it works

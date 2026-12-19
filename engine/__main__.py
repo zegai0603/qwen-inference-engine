@@ -14,6 +14,17 @@ from .sampling import sample
 
 
 def chat(args):
+    # Reject values that would crash or give nonsense later, before the slow model load.
+    for flag, ok, need in [
+        ("--max-len", args.max_len >= 2, "at least 2"),
+        ("--max-new-tokens", args.max_new_tokens >= 1, "at least 1"),
+        ("--temperature", args.temperature >= 0, "0 or more"),
+        ("--top-k", args.top_k >= 1, "at least 1"),
+        ("--top-p", 0 < args.top_p <= 1, "above 0 and at most 1"),
+        ("--repetition-penalty", args.repetition_penalty > 0, "above 0"),
+    ]:
+        if not ok:
+            raise SystemExit(f"{flag} must be {need}")
     if not Path("weights/model.safetensors").exists():
         raise SystemExit("weights/ not found: run ./download_weights.sh from the repo root first")
     print("loading model...", end="", flush=True)
