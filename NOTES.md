@@ -1,6 +1,6 @@
 # NOTES (working log)
 
-Claude's working log from the build: decisions, measured numbers with the command that produced them, bugs and progress. The README is the summary.
+Working log from the build: decisions, measured numbers with the command that produced them, bugs and progress. The README is the summary.
 
 ## How to run (all from the repo root)
 ```

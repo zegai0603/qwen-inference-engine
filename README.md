@@ -1,8 +1,8 @@
 # A small LLM inference engine
 
-Together with Claude, we built an inference engine for **Qwen2.5-0.5B-Instruct**, written from scratch, with a streaming chat in the terminal. It runs on an Apple-silicon GPU (MPS) or on CPU.
+An inference engine for **Qwen2.5-0.5B-Instruct**, written from scratch, with a streaming chat in the terminal. It runs on an Apple-silicon GPU (MPS) or on CPU.
 
-3 libraries are borrowed: PyTorch for tensor maths, `safetensors` to read the weight file, and `tokenizers` to turn text into token ids. Everything else is our collaborative effort: the forward pass, RoPE, grouped-query attention, the KV cache, the generation loop, sampling, the chat template and the CLI.
+3 libraries are borrowed: PyTorch for tensor maths, `safetensors` to read the weight file, and `tokenizers` to turn text into token ids. Everything else is implemented in this repo: the forward pass, RoPE, grouped-query attention, the KV cache, the generation loop, sampling, the chat template and the CLI.
 
 Hugging Face `transformers` is used only in tests and experiments, as a reference to check against.
 
@@ -189,7 +189,7 @@ Problems found on the way:
 2. Move batching into the engine, with conversations of different lengths.
 3. Add quantisation, and measure what it costs the same way I measured float16.
 
-`NOTES.md` is Claude's detailed working log: each decision, the command behind each number, and the bugs.
+`NOTES.md` is the detailed working log: each decision, the command behind each number, and the bugs.
 
 ## Personal Note
 
@@ -199,5 +199,3 @@ Cool stuffs:
 
 - The KV cache only made sense to me after seeing the no-cache version get slower with every token.
 - The biggest speed-up was not in the maths. Math might be wrong, but its more likely that my code is wrong.
-
-On working with AI: Claude wrote the code. My part was questioning the results, for example why 2 conversations on CPU were slower than 1, and grilling Claude for the inconsistencies/questions I have.
